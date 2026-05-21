@@ -25,9 +25,10 @@
   #treemap svg { width: 100%; height: 100%; display: block; cursor: grab; }
   #treemap svg.panning { cursor: grabbing; }
 
-  .cell rect { stroke: #111; stroke-width: 1; cursor: pointer; transition: opacity 0.12s; }
+  .cell rect { stroke: #111; stroke-width: 1.5; cursor: pointer; transition: opacity 0.12s; }
   .cell rect:hover { opacity: 0.85; stroke: #fff; stroke-width: 2; }
   .cell.selected rect { stroke: #ffcc00; stroke-width: 3; }
+  .cell .label { pointer-events: none; }
   .cell text { pointer-events: none; fill: #000; font-size: 11px; font-weight: 500; }
   .cell text.light { fill: #fff; }
 
@@ -86,6 +87,9 @@ let STATS = null;   // scan stats
 let stack = [];     // breadcrumb stack of shallow nodes (root → current)
 const levelCache = new Map(); // path -> { node, children } fetched from /api/level
 let renderToken = 0;          // guards against stale paints when levels load async
+let zoomLayer = null;         // the <g> all cells live in (set per render)
+let labelRefs = [];           // per-cell label handles, rebuilt each render (see refreshLabels)
+let pendingTransform = null, zoomRaf = 0; // rAF throttle for zoom/pan + label refresh
 
 // Fetch a directory's level (its direct children) on demand, caching the result so
 // breadcrumb back-navigation and resizes are instant.
@@ -229,8 +233,51 @@ function updateZoomLevel(k) {
   if (el) el.textContent = Math.round(k * 100) + "%";
 }
 
+// Show/size cell labels based on their *on-screen* size at the current zoom k.
+// The label group is counter-scaled by 1/k so text and its corner offset stay a
+// constant ~11px regardless of zoom — so as you zoom into tiny folders their names
+// appear at a readable size instead of growing without bound. Uses raw DOM (not d3)
+// because this runs every animation frame while zooming.
+function refreshLabels(k) {
+  const inv = 1 / k;
+  for (let i = 0; i < labelRefs.length; i++) {
+    const r = labelRefs[i];
+    const onW = r.w * k, onH = r.h * k;
+    if (onW < 40 || onH < 20) {
+      if (r.shown) { r.g.style.display = "none"; r.shown = false; }
+      continue;
+    }
+    if (!r.shown) { r.g.style.display = ""; r.shown = true; }
+    r.g.setAttribute("transform", "scale(" + inv + ")");
+    const txt = truncate(r.name, Math.floor(onW / 6));
+    if (txt !== r.curName) { r.nameEl.textContent = txt; r.curName = txt; }
+    const showSize = onH >= 34;
+    if (showSize !== r.sizeShown) {
+      r.sizeEl.style.display = showSize ? "" : "none";
+      r.sizeShown = showSize;
+    }
+  }
+}
+
+// Coalesce zoom/pan ticks (wheel fires many per frame) into one rAF so the layer
+// transform and the label refresh are applied together, exactly once per paint.
+function scheduleZoom(transform) {
+  pendingTransform = transform;
+  if (zoomRaf) return;
+  zoomRaf = requestAnimationFrame(() => {
+    zoomRaf = 0;
+    if (!zoomLayer || !pendingTransform) return;
+    zoomLayer.attr("transform", pendingTransform);
+    updateZoomLevel(pendingTransform.k);
+    refreshLabels(pendingTransform.k);
+  });
+}
+
 async function render() {
   const myToken = ++renderToken;
+  // A new render invalidates any queued zoom paint pointing at the old layer.
+  if (zoomRaf) { cancelAnimationFrame(zoomRaf); zoomRaf = 0; }
+  pendingTransform = null;
   renderBreadcrumb();
   const node = currentNode();
   const svg = d3.select("#treemap svg");
@@ -262,7 +309,8 @@ async function render() {
 
   svg.selectAll("*").remove();
   // All cells are drawn inside this group so d3-zoom can transform them together.
-  const zoomLayer = svg.append("g").attr("class", "zoom-layer");
+  zoomLayer = svg.append("g").attr("class", "zoom-layer");
+  labelRefs = [];
 
   // One treemap level = the current node's direct children. Each child is a shallow node
   // whose `size` is the pre-computed rollup total, so we treat them as leaves and let
@@ -286,7 +334,9 @@ async function render() {
   d3.treemap()
     .tile(d3.treemapSquarify)
     .size([W, H])
-    .paddingInner(1)
+    // No geometric gap: cells tile flush and the non-scaling 1.5px stroke is the only
+    // divider, so dividers stay a constant width on screen instead of bloating on zoom.
+    .paddingInner(0)
     .round(true)(root);
 
   const cell = zoomLayer.selectAll("g.cell")
@@ -302,24 +352,31 @@ async function render() {
     // Keep stroke visually 1px even when zoomed in, so cell borders don't bloat.
     .attr("vector-effect", "non-scaling-stroke");
 
-  // Labels — only if cell is big enough to fit text.
+  // Labels — build a (hidden) label group for every cell. refreshLabels() then reveals
+  // and counter-scales them based on each cell's on-screen size at the current zoom, so
+  // small folders surface their names (at a constant readable size) as you zoom in.
+  const SVGNS = "http://www.w3.org/2000/svg";
   cell.each(function(d) {
-    const w = d.x1 - d.x0, h = d.y1 - d.y0;
-    if (w < 40 || h < 20) return;
-    const g = d3.select(this);
     const fill = colorFor(d.data);
     const tc = textColorFor(fill);
-    g.append("text")
-      .attr("x", 4).attr("y", 14)
-      .attr("fill", tc)
-      .text(truncate(d.data.name, Math.floor(w / 6)));
-    if (h >= 34) {
-      g.append("text")
-        .attr("x", 4).attr("y", 28)
-        .attr("fill", tc)
-        .attr("opacity", 0.75)
-        .text(fmtBytes(d.data.size));
-    }
+    const g = document.createElementNS(SVGNS, "g");
+    g.setAttribute("class", "label");
+    g.style.display = "none";
+    const nameEl = document.createElementNS(SVGNS, "text");
+    nameEl.setAttribute("x", 4); nameEl.setAttribute("y", 14); nameEl.setAttribute("fill", tc);
+    g.appendChild(nameEl);
+    const sizeEl = document.createElementNS(SVGNS, "text");
+    sizeEl.setAttribute("x", 4); sizeEl.setAttribute("y", 28); sizeEl.setAttribute("fill", tc);
+    sizeEl.setAttribute("opacity", 0.75);
+    sizeEl.textContent = fmtBytes(d.data.size);
+    sizeEl.style.display = "none";
+    g.appendChild(sizeEl);
+    this.appendChild(g);
+    labelRefs.push({
+      g, nameEl, sizeEl, name: d.data.name,
+      w: d.x1 - d.x0, h: d.y1 - d.y0,
+      shown: false, sizeShown: false, curName: null,
+    });
   });
 
   // Interactions: single click = select, double click = enter (dirs only)
@@ -352,14 +409,12 @@ async function render() {
     .extent([[0, 0], [W, H]])
     .filter(event => !event.button && event.type !== "dblclick")
     .on("start", (event) => { if (event.sourceEvent && event.sourceEvent.type === "mousedown") svg.classed("panning", true); })
-    .on("zoom", (event) => {
-      zoomLayer.attr("transform", event.transform);
-      updateZoomLevel(event.transform.k);
-    })
+    .on("zoom", (event) => scheduleZoom(event.transform))
     .on("end", () => svg.classed("panning", false));
 
   svg.call(zoomBehavior).on("dblclick.zoom", null);
   updateZoomLevel(1);
+  refreshLabels(1);
 
   showDetails(node);
 }
