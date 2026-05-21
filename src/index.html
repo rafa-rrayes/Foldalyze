@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Foldalyze</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #1a1a1a; color: #e0e0e0; overflow: hidden; }
+  #app { display: grid; grid-template-rows: auto auto 1fr auto; height: 100vh; min-height: 0; }
+
+  header { background: #222; padding: 12px 20px; border-bottom: 1px solid #333; display: flex; align-items: center; gap: 16px; }
+  header h1 { font-size: 18px; font-weight: 600; color: #fff; }
+  header .stats { color: #888; font-size: 13px; }
+  header .stats strong { color: #ddd; }
+
+  #breadcrumb { background: #1e1e1e; padding: 8px 20px; border-bottom: 1px solid #333; font-size: 13px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  #breadcrumb .crumb { cursor: pointer; color: #6cb6ff; padding: 2px 6px; border-radius: 3px; }
+  #breadcrumb .crumb:hover { background: #2a2a2a; }
+  #breadcrumb .sep { color: #555; }
+  #breadcrumb .current { color: #ddd; padding: 2px 6px; }
+
+  main { display: grid; grid-template-columns: 1fr 320px; min-height: 0; overflow: hidden; }
+
+  #treemap { position: relative; overflow: hidden; background: #111; min-height: 0; min-width: 0; }
+  #treemap svg { width: 100%; height: 100%; display: block; cursor: grab; }
+  #treemap svg.panning { cursor: grabbing; }
+
+  .cell rect { stroke: #111; stroke-width: 1; cursor: pointer; transition: opacity 0.12s; }
+  .cell rect:hover { opacity: 0.85; stroke: #fff; stroke-width: 2; }
+  .cell.selected rect { stroke: #ffcc00; stroke-width: 3; }
+  .cell text { pointer-events: none; fill: #000; font-size: 11px; font-weight: 500; }
+  .cell text.light { fill: #fff; }
+
+  #zoom-controls { position: absolute; bottom: 12px; right: 12px; display: flex; flex-direction: column; gap: 4px; background: rgba(34,34,34,0.9); border: 1px solid #333; border-radius: 4px; padding: 4px; z-index: 10; }
+  #zoom-controls button { width: 28px; height: 28px; background: transparent; color: #ddd; border: none; font-size: 16px; font-weight: 600; cursor: pointer; border-radius: 3px; line-height: 1; }
+  #zoom-controls button:hover { background: #333; color: #fff; }
+  #zoom-controls .level { font-size: 10px; color: #888; text-align: center; padding: 2px 0; font-family: "SF Mono", Consolas, monospace; }
+
+  #details { background: #1e1e1e; border-left: 1px solid #333; padding: 16px; overflow-y: auto; }
+  #details h2 { font-size: 14px; color: #888; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px; }
+  #details .name { font-size: 16px; font-weight: 600; color: #fff; margin-bottom: 4px; word-break: break-all; }
+  #details .path { font-size: 12px; color: #888; margin-bottom: 16px; word-break: break-all; font-family: "SF Mono", Consolas, monospace; }
+  #details .row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #2a2a2a; font-size: 13px; }
+  #details .row .k { color: #888; }
+  #details .row .v { color: #e0e0e0; font-family: "SF Mono", Consolas, monospace; }
+  #details .hint { margin-top: 16px; padding: 10px; background: #252525; border-radius: 4px; font-size: 12px; color: #999; line-height: 1.5; }
+  #details .actions { margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; }
+  #details .actions button { background: #2c2c2c; color: #e0e0e0; border: 1px solid #3a3a3a; padding: 6px 10px; font-size: 12px; border-radius: 4px; cursor: pointer; font-family: inherit; }
+  #details .actions button:hover { background: #3a3a3a; border-color: #555; color: #fff; }
+  #details .actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+  #details .toast { margin-top: 8px; font-size: 12px; color: #ff6b6b; min-height: 16px; }
+  #details .toast.ok { color: #6cc070; }
+
+  footer { background: #222; padding: 6px 20px; border-top: 1px solid #333; font-size: 11px; color: #666; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>📁 Foldalyze</h1>
+    <div class="stats" id="stats">Loading…</div>
+  </header>
+  <nav id="breadcrumb"></nav>
+  <main>
+    <div id="treemap">
+      <svg></svg>
+      <div id="zoom-controls">
+        <button id="zoom-in" title="Zoom in">+</button>
+        <div class="level" id="zoom-level">100%</div>
+        <button id="zoom-out" title="Zoom out">−</button>
+        <button id="zoom-reset" title="Reset zoom">⟳</button>
+      </div>
+    </div>
+    <aside id="details">
+      <h2>Details</h2>
+      <div id="details-body"><p style="color:#666;font-size:13px">Click a cell to see details.</p></div>
+    </aside>
+  </main>
+  <footer>Click to select · Double-click a folder to enter · Scroll to zoom · Drag to pan · Click breadcrumbs to go back</footer>
+</div>
+
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<script>
+let ROOT = null;    // shallow root node (no nested children)
+let STATS = null;   // scan stats
+let stack = [];     // breadcrumb stack of shallow nodes (root → current)
+const levelCache = new Map(); // path -> { node, children } fetched from /api/level
+let renderToken = 0;          // guards against stale paints when levels load async
+
+// Fetch a directory's level (its direct children) on demand, caching the result so
+// breadcrumb back-navigation and resizes are instant.
+async function fetchLevel(path) {
+  if (levelCache.has(path)) return levelCache.get(path);
+  const resp = await fetch(`/api/level?path=${encodeURIComponent(path)}`);
+  if (!resp.ok) throw new Error(await resp.text());
+  const data = await resp.json(); // { node, children }
+  levelCache.set(path, data);
+  return data;
+}
+
+function fmtBytes(b) {
+  if (b < 1024) return b + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = b / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(v < 10 ? 2 : 1) + " " + units[i];
+}
+
+// Deterministic color per file extension (or kind)
+function colorFor(node) {
+  if (node.kind === "dir") return "#4a6fa5";
+  if (node.kind === "symlink") return "#8a6fa5";
+  if (node.kind === "other") return "#6a6a6a";
+  const name = node.name || "";
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+  // Hash the extension to a hue
+  let h = 0;
+  for (let i = 0; i < ext.length; i++) h = (h * 31 + ext.charCodeAt(i)) >>> 0;
+  const hue = h % 360;
+  return `hsl(${hue}, 45%, 62%)`;
+}
+
+// Pick dark or light text based on background luminance
+function textColorFor(hex) {
+  // Accepts both hex (#rrggbb) and hsl(...) — for hsl we just use a rough heuristic.
+  if (hex.startsWith("hsl")) return "#000";
+  const c = d3.color(hex);
+  if (!c) return "#000";
+  const { r, g, b } = c.rgb();
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  return lum > 150 ? "#000" : "#fff";
+}
+
+function currentNode() {
+  return stack.length === 0 ? ROOT : stack[stack.length - 1];
+}
+
+function renderBreadcrumb() {
+  const el = document.getElementById("breadcrumb");
+  el.innerHTML = "";
+  const makeCrumb = (label, idx) => {
+    const span = document.createElement("span");
+    span.className = idx === stack.length ? "current" : "crumb";
+    span.textContent = label;
+    if (idx < stack.length) {
+      span.onclick = () => { stack = stack.slice(0, idx); render(); };
+    }
+    return span;
+  };
+  el.appendChild(makeCrumb(ROOT.name || "/", 0));
+  stack.forEach((n, i) => {
+    const sep = document.createElement("span");
+    sep.className = "sep"; sep.textContent = "›";
+    el.appendChild(sep);
+    el.appendChild(makeCrumb(n.name, i + 1));
+  });
+}
+
+function renderStats() {
+  const s = document.getElementById("stats");
+  s.innerHTML = `<strong>${STATS.total_files.toLocaleString()}</strong> files · ` +
+                `<strong>${STATS.total_dirs.toLocaleString()}</strong> folders · ` +
+                `<strong>${fmtBytes(STATS.total_bytes)}</strong> · ` +
+                `scanned in <strong>${STATS.scan_duration_ms} ms</strong>`;
+}
+
+function showDetails(node) {
+  const body = document.getElementById("details-body");
+  const pctOfRoot = ((node.size / ROOT.size) * 100).toFixed(3);
+  const pctOfParent = ((node.size / currentNode().size) * 100).toFixed(2);
+  body.innerHTML = `
+    <div class="name">${escapeHtml(node.name)}</div>
+    <div class="path">${escapeHtml(node.path)}</div>
+    <div class="row"><span class="k">Kind</span><span class="v">${node.kind}</span></div>
+    <div class="row"><span class="k">Total size</span><span class="v">${fmtBytes(node.size)}</span></div>
+    <div class="row"><span class="k">Logical size</span><span class="v">${fmtBytes(node.logical_size)}</span></div>
+    <div class="row"><span class="k">Overhead</span><span class="v">${fmtBytes(node.overhead)}</span></div>
+    <div class="row"><span class="k">% of parent</span><span class="v">${pctOfParent}%</span></div>
+    <div class="row"><span class="k">% of root</span><span class="v">${pctOfRoot}%</span></div>
+    ${node.permissions ? `<div class="row"><span class="k">Permissions</span><span class="v">${node.permissions}</span></div>` : ""}
+    ${node.modified ? `<div class="row"><span class="k">Modified</span><span class="v">${node.modified}</span></div>` : ""}
+    ${node.child_count ? `<div class="row"><span class="k">Children</span><span class="v">${node.child_count}</span></div>` : ""}
+    ${node.kind === "dir" && node.child_count ? `<div class="hint">💡 Double-click to enter this folder.</div>` : ""}
+    <div class="actions">
+      <button data-act="open">${node.kind === "dir" ? "Open folder" : "Open file"}</button>
+      <button data-act="reveal">Reveal in ${revealAppName()}</button>
+    </div>
+    <div class="toast" id="open-toast"></div>
+  `;
+  body.querySelector('[data-act="open"]').onclick = () => openOnDevice(node.path, false);
+  body.querySelector('[data-act="reveal"]').onclick = () => openOnDevice(node.path, true);
+}
+
+function revealAppName() {
+  const ua = navigator.userAgent;
+  if (ua.includes("Mac")) return "Finder";
+  if (ua.includes("Windows")) return "Explorer";
+  return "file manager";
+}
+
+async function openOnDevice(path, reveal) {
+  const toast = document.getElementById("open-toast");
+  if (toast) { toast.textContent = ""; toast.className = "toast"; }
+  try {
+    const resp = await fetch(`/api/open?path=${encodeURIComponent(path)}&reveal=${reveal ? "true" : "false"}`, { method: "POST" });
+    if (!resp.ok) {
+      const msg = await resp.text();
+      if (toast) { toast.textContent = `Couldn't open: ${msg}`; toast.className = "toast"; }
+      return;
+    }
+    if (toast) { toast.textContent = reveal ? "Revealed in file manager." : "Opened."; toast.className = "toast ok"; }
+    setTimeout(() => { if (toast) toast.textContent = ""; }, 2000);
+  } catch (e) {
+    if (toast) { toast.textContent = `Network error: ${e}`; toast.className = "toast"; }
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// d3-zoom behavior. Created once and re-applied to the svg every render so
+// the zoom state resets cleanly when the user navigates into a new folder.
+let zoomBehavior = null;
+
+function updateZoomLevel(k) {
+  const el = document.getElementById("zoom-level");
+  if (el) el.textContent = Math.round(k * 100) + "%";
+}
+
+async function render() {
+  const myToken = ++renderToken;
+  renderBreadcrumb();
+  const node = currentNode();
+  const svg = d3.select("#treemap svg");
+  const container = document.getElementById("treemap");
+  const W = container.clientWidth, H = container.clientHeight;
+  svg.attr("viewBox", `0 0 ${W} ${H}`);
+
+  // Fetch this level's direct children (cached after first visit). For uncached levels
+  // show a placeholder while the request is in flight, and bail if a newer render started.
+  let level = levelCache.get(node.path);
+  if (!level) {
+    svg.selectAll("*").remove();
+    svg.append("text")
+      .attr("x", W / 2).attr("y", H / 2)
+      .attr("text-anchor", "middle").attr("fill", "#555").text("Loading…");
+    try {
+      level = await fetchLevel(node.path);
+    } catch (e) {
+      if (myToken !== renderToken) return;
+      svg.selectAll("*").remove();
+      svg.append("text")
+        .attr("x", W / 2).attr("y", H / 2)
+        .attr("text-anchor", "middle").attr("fill", "#a55")
+        .text("Failed to load: " + e.message);
+      return;
+    }
+    if (myToken !== renderToken) return; // a newer navigation/resize superseded us
+  }
+
+  svg.selectAll("*").remove();
+  // All cells are drawn inside this group so d3-zoom can transform them together.
+  const zoomLayer = svg.append("g").attr("class", "zoom-layer");
+
+  // One treemap level = the current node's direct children. Each child is a shallow node
+  // whose `size` is the pre-computed rollup total, so we treat them as leaves and let
+  // d3's .sum() use that size directly (no recursion into descendants — we don't ship them).
+  const children = level.children.slice().sort((a, b) => b.size - a.size);
+  if (children.length === 0) {
+    svg.append("text")
+      .attr("x", W / 2).attr("y", H / 2)
+      .attr("text-anchor", "middle").attr("fill", "#555")
+      .text(node.kind === "dir" ? "(empty folder)" : "(no children — this is a file)");
+    showDetails(node);
+    updateZoomLevel(1);
+    return;
+  }
+
+  const root = d3.hierarchy({ children })
+    .sum(d => d.size ? d.size : 0)
+    // Important: we pre-sorted, but d3 wants a comparator for stable tiling.
+    .sort((a, b) => b.value - a.value);
+
+  d3.treemap()
+    .tile(d3.treemapSquarify)
+    .size([W, H])
+    .paddingInner(1)
+    .round(true)(root);
+
+  const cell = zoomLayer.selectAll("g.cell")
+    .data(root.leaves())
+    .join("g")
+    .attr("class", "cell")
+    .attr("transform", d => `translate(${d.x0},${d.y0})`);
+
+  cell.append("rect")
+    .attr("width", d => Math.max(0, d.x1 - d.x0))
+    .attr("height", d => Math.max(0, d.y1 - d.y0))
+    .attr("fill", d => colorFor(d.data))
+    // Keep stroke visually 1px even when zoomed in, so cell borders don't bloat.
+    .attr("vector-effect", "non-scaling-stroke");
+
+  // Labels — only if cell is big enough to fit text.
+  cell.each(function(d) {
+    const w = d.x1 - d.x0, h = d.y1 - d.y0;
+    if (w < 40 || h < 20) return;
+    const g = d3.select(this);
+    const fill = colorFor(d.data);
+    const tc = textColorFor(fill);
+    g.append("text")
+      .attr("x", 4).attr("y", 14)
+      .attr("fill", tc)
+      .text(truncate(d.data.name, Math.floor(w / 6)));
+    if (h >= 34) {
+      g.append("text")
+        .attr("x", 4).attr("y", 28)
+        .attr("fill", tc)
+        .attr("opacity", 0.75)
+        .text(fmtBytes(d.data.size));
+    }
+  });
+
+  // Interactions: single click = select, double click = enter (dirs only)
+  cell
+    .on("click", function(event, d) {
+      event.stopPropagation();
+      svg.selectAll("g.cell").classed("selected", false);
+      d3.select(this).classed("selected", true);
+      showDetails(d.data);
+    })
+    .on("dblclick", function(event, d) {
+      event.stopPropagation();
+      const child = d.data;
+      if (child.kind === "dir" && child.child_count > 0) {
+        stack.push(child);
+        render();
+      }
+    });
+
+  // Selecting outside any cell shows details for current folder.
+  svg.on("click", () => {
+    svg.selectAll("g.cell").classed("selected", false);
+    showDetails(currentNode());
+  });
+
+  // Wheel to zoom, drag to pan. Filter out dblclick so navigating into folders still works.
+  zoomBehavior = d3.zoom()
+    .scaleExtent([1, 40])
+    .translateExtent([[0, 0], [W, H]])
+    .extent([[0, 0], [W, H]])
+    .filter(event => !event.button && event.type !== "dblclick")
+    .on("start", (event) => { if (event.sourceEvent && event.sourceEvent.type === "mousedown") svg.classed("panning", true); })
+    .on("zoom", (event) => {
+      zoomLayer.attr("transform", event.transform);
+      updateZoomLevel(event.transform.k);
+    })
+    .on("end", () => svg.classed("panning", false));
+
+  svg.call(zoomBehavior).on("dblclick.zoom", null);
+  updateZoomLevel(1);
+
+  showDetails(node);
+}
+
+function zoomBy(factor) {
+  if (!zoomBehavior) return;
+  d3.select("#treemap svg").transition().duration(180).call(zoomBehavior.scaleBy, factor);
+}
+function zoomReset() {
+  if (!zoomBehavior) return;
+  d3.select("#treemap svg").transition().duration(180).call(zoomBehavior.transform, d3.zoomIdentity);
+}
+
+function truncate(s, n) {
+  if (s.length <= n) return s;
+  if (n <= 1) return s[0];
+  return s.slice(0, Math.max(1, n - 1)) + "…";
+}
+
+async function main() {
+  const resp = await fetch("/api/scan");
+  const data = await resp.json(); // { root, children, total_* }
+  ROOT = data.root;
+  STATS = data;
+  // Seed the cache with the root level so the first render needs no extra round-trip.
+  levelCache.set(ROOT.path, { node: ROOT, children: data.children });
+  renderStats();
+  render();
+  window.addEventListener("resize", render);
+  document.getElementById("zoom-in").onclick = () => zoomBy(1.5);
+  document.getElementById("zoom-out").onclick = () => zoomBy(1 / 1.5);
+  document.getElementById("zoom-reset").onclick = zoomReset;
+}
+
+main();
+</script>
+</body>
+</html>

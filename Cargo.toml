@@ -1,0 +1,31 @@
+[package]
+name = "foldalyze"
+version = "0.1.0"
+edition = "2021"
+description = "Fast folder visualizer with a treemap UI"
+
+[[bin]]
+name = "foldalyze"
+path = "src/main.rs"
+
+[dependencies]
+# Parallel directory walking — fast scan
+jwalk = "0.8"
+# Web server
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+# JSON serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# CLI args
+clap = { version = "4", features = ["derive"] }
+# Open browser
+webbrowser = "1"
+# Time formatting
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
